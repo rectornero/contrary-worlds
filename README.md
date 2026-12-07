@@ -34,6 +34,27 @@ B back, Y build, X bag.
 - **Day and night**: a day runs 6:00 to 2:00 in ten real minutes; the sky warms at dusk, lamps and windows light up, a
   second music layer joins at night. Bed ends the day whenever you like and saves. At 2:00 the clock simply waits.
 
+## Milestone 2: closer to the design doc (`starchasers` PR 176)
+
+- **Mara** is the fourth neighbour (the lyre-shop house on her own lane); she teaches jade paint.
+- **The Standing Orders** sit on the poster column by the square, with the seven orders. Two Punctuality Wardens (clock
+  faces stuck at 06:00) only ever remind you. The board holds one **neighbourhood project** at a time:
+  *Jade benches* (Mara: 3 Planks, 2 Jade Paint, 4 Stone) strikes order 1, and then *Rain timetable* (Zephir, who
+  visits from the Station once it's up: 3 Misting Nozzles, 4 Wood, 2 Moonberry Jam) strikes order 2. A struck order
+  gets a line through it and a handwritten crew note. Orders 3 to 7 show on the board for later projects. Before
+  order 5 is struck, the lamps dim at 22:00.
+- **Stellars**: a free morning share of 30, a wallet that holds 90, and the canal stall on the east lane with flat
+  prices.
+- **Rest**: sit on the square's assigned benches (or, after order 1, any seat, or anywhere with **R**). Time slips by
+  while you sit and fills **Ease**. A neighbour close by keeps you company once a day (+15), and so does "Sit together"
+  in talks. Naps at home go to 11:00, 17:00 or 21:00. Full Ease gives +1 on everything you gather that day.
+- **Workbench** on the west lane: plank (known from the start), and lilac wreath, moonberry jam, misting nozzle and
+  jade paint, each taught by a neighbour's first chat.
+- **Berry beds** you place can be watered and grow overnight. An unwatered bed gets flagged by the Warden but never
+  dies. After order 2 the beds water themselves.
+- The clock waits while you talk, use a menu or decorate.
+- `./run.sh shots orders` runs the screenshot tour for these features.
+
 ## Where things are
 
 - `scripts/data.gd`: the map, neighbours and their lines, items, homes and decor (all content).

@@ -14,6 +14,8 @@ var font_num: Font
 var font_hand: Font
 var clock_label: Label
 var day_label: Label
+var wallet_label: Label
+var ease_bar: ProgressBar
 var bag_row: HBoxContainer
 var prompt_label: Label
 var toasts: VBoxContainer
@@ -61,6 +63,22 @@ func _ready() -> void:
 	clock_label = _label("", 30, PLUM, font_num)
 	cv.add_child(day_label)
 	cv.add_child(clock_label)
+	wallet_label = _label("", 17, PLUM_SOFT, font)
+	cv.add_child(wallet_label)
+	ease_bar = ProgressBar.new()
+	ease_bar.show_percentage = false
+	ease_bar.custom_minimum_size = Vector2(150, 8)
+	ease_bar.max_value = Data.EASE_MAX
+	var eb := StyleBoxFlat.new()
+	eb.bg_color = CREAM_2
+	eb.set_corner_radius_all(4)
+	var ef := StyleBoxFlat.new()
+	ef.bg_color = Color(0.45, 0.78, 0.66)
+	ef.set_corner_radius_all(4)
+	ease_bar.add_theme_stylebox_override("background", eb)
+	ease_bar.add_theme_stylebox_override("fill", ef)
+	ease_bar.tooltip_text = "Ease: fills when you rest and keep company"
+	cv.add_child(ease_bar)
 
 	# bag, top right
 	var bp := _panel()
@@ -139,7 +157,7 @@ func _ready() -> void:
 	page.visible = false
 	root.add_child(page)
 	page_body = VBoxContainer.new()
-	page_body.add_theme_constant_override("separation", 10)
+	page_body.add_theme_constant_override("separation", 6)
 	page.add_child(page_body)
 
 	# the build panel, left side
@@ -180,6 +198,8 @@ func _ready() -> void:
 func _process(delta: float) -> void:
 	clock_label.text = Game.clock_text()
 	day_label.text = "Day %d  ·  %s" % [Game.day, Game.part_of_day()]
+	wallet_label.text = "%d Stellars  ·  Ease" % Game.stellars
+	ease_bar.value = Game.ease
 	_open_guard = maxf(0.0, _open_guard - delta)
 	if talk.visible and talk_text.visible_ratio < 1.0:
 		_typing += delta
@@ -319,6 +339,12 @@ func show_bag() -> void:
 		h.add_child(_icon(Data.ITEMS[k].icon, 40))
 		h.add_child(_label("%s  ×%d" % [Data.ITEMS[k].name, Game.count(k)], 21, PLUM, font))
 		grid.add_child(h)
+	var made := []
+	for k in Data.MADE_ORDER:
+		if Game.count(k) > 0:
+			made.append("%s ×%d" % [Data.ITEMS[k].name, Game.count(k)])
+	b.add_child(_label("Made: " + (", ".join(made) if made else "nothing yet (the workbench is on the west lane)"), 18, PLUM_SOFT, font))
+	b.add_child(_label("%d Stellars   ·   Ease %d / %d" % [Game.stellars, int(Game.ease), Data.EASE_MAX], 18, PLUM_SOFT, font))
 	b.add_child(HSeparator.new())
 	for id in Data.NEIGHBOR_ORDER:
 		var h := HBoxContainer.new()
@@ -332,6 +358,28 @@ func show_bag() -> void:
 		h.add_child(_label("   %d / %d to the next heart" % [pts, Game.POINTS_PER_HEART], 17, PLUM_SOFT, font))
 		b.add_child(h)
 	b.add_child(_label("I / Tab / Esc to close", 16, PLUM_SOFT, font))
+
+## A wrapped rich-text line for pages (bbcode on).
+func rich(t: String, s: int, c: Color) -> RichTextLabel:
+	var r := RichTextLabel.new()
+	r.bbcode_enabled = true
+	r.fit_content = true
+	r.scroll_active = false
+	r.custom_minimum_size = Vector2(600, 0)
+	r.add_theme_font_override("normal_font", font)
+	r.add_theme_font_override("bold_font", font_num)
+	r.add_theme_font_size_override("normal_font_size", s)
+	r.add_theme_font_size_override("bold_font_size", s)
+	r.add_theme_color_override("default_color", c)
+	r.text = t
+	return r
+
+## A crew note in handwriting (Caveat), as beside a struck term in Starchasers' contract.
+func hand(t: String) -> Label:
+	var l := _label("      " + t, 24, ROSE, font_hand)
+	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	l.custom_minimum_size = Vector2(600, 0)
+	return l
 
 func show_notes(title: String, lines: Array) -> void:
 	var b := open_page(title)

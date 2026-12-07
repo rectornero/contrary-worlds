@@ -7,6 +7,8 @@ signal toast(text: String)
 signal day_started(day: int)
 signal late_night
 signal hearts_up(id: String, hearts: int)
+signal order_struck(index: int)
+signal learned(recipe: String)
 
 const SAVE_PATH := "user://contrary_worlds.json"
 const DAY_START := 6 * 60          # 6:00
@@ -30,6 +32,14 @@ var picked := {}             # gather key -> day it was picked
 var home := ""               # "" = the tent; else a key of Data.HOMES
 var decor := []              # [{"id": .., "x": .., "y": ..}] top-left tile of the footprint
 var intro_seen := false
+var stellars := Data.MORNING_SHARE
+var known := ["plank"]       # recipes
+var ease := 0.0
+var company := {}            # id -> day you last kept them company
+var progress := {}           # project index (as string) -> {item: n given}
+var struck := {}             # order index (as string) -> day it was struck
+var met := {}                # id -> true once you've had a first chat (teaches their recipe)
+var flagged_note := ""       # the Warden's morning note about unwatered beds
 
 var clock_running := true
 var saving := true           # tests switch it off
@@ -99,9 +109,13 @@ func sky_tint() -> Color:
 	return dusk.lerp(deep, clampf((h - 19.0) / 2.0, 0.0, 1.0))
 
 func sleep() -> void:
+	var yesterday := day
 	day += 1
 	minute = DAY_START + 60   # wake at 7:00
 	_late_sent = false
+	ease = 0.0
+	_flag_beds(yesterday)
+	morning_share()
 	save()
 	day_started.emit(day)
 	changed.emit()
@@ -141,6 +155,8 @@ func gather(key: String, item: String, n: int) -> bool:
 	if not can_gather(key):
 		return false
 	picked[key] = day
+	if at_ease():
+		n += 1
 	add(item, n)
 	toast.emit("+%d %s" % [n, Data.ITEMS[item].name])
 	return true
@@ -169,6 +185,12 @@ func chat(id: String) -> bool:
 		return false
 	talked[id] = day
 	befriend(id, TALK_POINTS)
+	if not met.has(id):
+		met[id] = true
+		var r: String = Data.NEIGHBORS[id].get("teaches", "")
+		if r != "" and not r in known:
+			known.append(r)
+			learned.emit(r)
 	return true
 
 func can_gift(id: String) -> bool:
@@ -253,7 +275,7 @@ func can_place(id: String, at: Vector2i) -> bool:
 func place(id: String, at: Vector2i) -> bool:
 	if not unlocked(id) or not can_place(id, at) or not pay(Data.DECOR[id].cost):
 		return false
-	decor.append({"id": id, "x": at.x, "y": at.y})
+	decor.append({"id": id, "x": at.x, "y": at.y, "d": day})
 	changed.emit()
 	return true
 
@@ -273,10 +295,175 @@ func pick_up(i: int) -> bool:
 	refund(Data.DECOR[d.id].cost)
 	return true
 
+# ---------------------------------------------------------------- Stellars and the stall
+func morning_share() -> void:
+	var before := stellars
+	stellars = mini(Data.WALLET_MAX, stellars + Data.MORNING_SHARE)
+	if stellars > before:
+		toast.emit("Morning share: +%d Stellars" % (stellars - before))
+	changed.emit()
+
+func buy(item: String) -> bool:
+	var price: int = Data.STALL.get(item, 0)
+	if price <= 0 or stellars < price:
+		return false
+	stellars -= price
+	add(item, 1)
+	return true
+
+# ---------------------------------------------------------------- the workbench
+func can_craft(r: String) -> bool:
+	return r in known and can_pay(Data.RECIPES[r].needs)
+
+func craft(r: String) -> bool:
+	if not can_craft(r):
+		return false
+	pay(Data.RECIPES[r].needs)
+	add(r, 1)
+	return true
+
+# ---------------------------------------------------------------- the Standing Orders
+func is_struck(order: int) -> bool:
+	return struck.has(str(order))
+
+## The project on the board now: the first whose order still stands (-1 when all prototype projects are done).
+func project() -> int:
+	for i in Data.PROJECTS.size():
+		if not is_struck(Data.PROJECTS[i].order):
+			return i
+	return -1
+
+func given(p: int, item: String) -> int:
+	return int(progress.get(str(p), {}).get(item, 0))
+
+func project_done(p: int) -> bool:
+	for k in Data.PROJECTS[p].needs:
+		if given(p, k) < int(Data.PROJECTS[p].needs[k]):
+			return false
+	return true
+
+## Give what you have towards the current project. Returns how many things went in; strikes the order when complete.
+func chip_in() -> int:
+	var p := project()
+	if p < 0:
+		return 0
+	var pr: Dictionary = progress.get(str(p), {})
+	var n := 0
+	for k in Data.PROJECTS[p].needs:
+		var want: int = int(Data.PROJECTS[p].needs[k]) - int(pr.get(k, 0))
+		var put := mini(want, count(k))
+		if put > 0:
+			bag[k] = count(k) - put
+			pr[k] = int(pr.get(k, 0)) + put
+			n += put
+	progress[str(p)] = pr
+	if project_done(p):
+		var o: int = Data.PROJECTS[p].order
+		struck[str(o)] = day
+		befriend(Data.PROJECTS[p].lead, 50)
+		save()
+		order_struck.emit(o)
+	changed.emit()
+	return n
+
+## Visitors come once the project they lead is on the board (or done).
+func visiting(id: String) -> bool:
+	for i in Data.PROJECTS.size():
+		if Data.PROJECTS[i].lead == id:
+			return i <= project() or project() < 0
+	return true
+
+# ---------------------------------------------------------------- rest
+## "assigned" seats (the square's benches) always work; your own seats and the ground only once order 1 is struck.
+func can_rest(kind: String) -> bool:
+	return kind == "assigned" or is_struck(0)
+
+## Sitting for some game minutes fills Ease; seats pay double once order 1 is struck ("every seat pays").
+func rest(game_minutes: float, seat: bool) -> void:
+	var was := at_ease()
+	var rate := 1.0 / 6.0
+	if seat and is_struck(0):
+		rate *= 2.0
+	ease = minf(Data.EASE_MAX, ease + game_minutes * rate)
+	if at_ease() and not was:
+		toast.emit("You're at ease: gathering gives +1 for the rest of the day.")
+	changed.emit()
+
+func at_ease() -> bool:
+	return ease >= Data.EASE_MAX
+
+func can_keep_company(id: String) -> bool:
+	return int(company.get(id, -1)) != day
+
+func keep_company(id: String) -> bool:
+	if not can_keep_company(id):
+		return false
+	company[id] = day
+	befriend(id, Data.COMPANY_POINTS)
+	ease = minf(Data.EASE_MAX, ease + 20.0)
+	return true
+
+## A nap moves time to the next part of the day (11:00, 17:00, 21:00) and never past the evening.
+func nap_target() -> float:
+	for h in [11.0, 17.0, 21.0]:
+		if minute < h * 60.0 - 1.0:
+			return h * 60.0
+	return -1.0
+
+func nap() -> bool:
+	var t := nap_target()
+	if t < 0:
+		return false
+	minute = t
+	ease = minf(Data.EASE_MAX, ease + 15.0)
+	changed.emit()
+	return true
+
+# ---------------------------------------------------------------- berry beds
+## A bed grows overnight after a watering (or always, once order 2 is struck). Plants never die.
+func bed_state(i: int) -> String:
+	var d: Dictionary = decor[i]
+	if int(d.get("p", -1)) == day:
+		return "picked"
+	var planted := int(d.get("d", 0))
+	if planted < day and (is_struck(1) or int(d.get("w", -9)) == day - 1):
+		return "ripe"
+	if not is_struck(1) and int(d.get("w", -9)) != day:
+		return "dry"
+	return "growing"
+
+func water(i: int) -> bool:
+	if bed_state(i) != "dry":
+		return false
+	decor[i]["w"] = day
+	changed.emit()
+	return true
+
+func harvest(i: int) -> bool:
+	if bed_state(i) != "ripe":
+		return false
+	decor[i]["p"] = day
+	add("berry", 3)
+	toast.emit("+3 Moonberries")
+	return true
+
+func _flag_beds(yesterday: int) -> void:
+	flagged_note = ""
+	if is_struck(1):
+		return
+	var n := 0
+	for d in decor:
+		if Data.DECOR[d.id].get("bed", false) and int(d.get("w", -9)) != yesterday and int(d.get("d", 0)) < yesterday + 1:
+			n += 1
+	if n > 0:
+		flagged_note = "Warden of Gardens: %d bed%s unwatered yesterday, flagged per Standing Order 2. Nothing is lost. Please water anyway." % [n, "" if n == 1 else "s"]
+
 # ---------------------------------------------------------------- save
 func to_dict() -> Dictionary:
 	return {"v": 1, "day": day, "minute": minute, "bag": bag, "friends": friends, "talked": talked, "gifted": gifted,
-		"favour_day": favour_day, "picked": picked, "home": home, "decor": decor, "intro_seen": intro_seen}
+		"favour_day": favour_day, "picked": picked, "home": home, "decor": decor, "intro_seen": intro_seen,
+		"stellars": stellars, "known": known, "ease": ease, "company": company, "progress": progress, "struck": struck,
+		"met": met}
 
 func from_dict(d: Dictionary) -> void:
 	day = int(d.get("day", 1))
@@ -290,9 +477,17 @@ func from_dict(d: Dictionary) -> void:
 	home = String(d.get("home", ""))
 	decor = d.get("decor", [])
 	intro_seen = bool(d.get("intro_seen", false))
+	stellars = int(d.get("stellars", Data.MORNING_SHARE))
+	known = d.get("known", ["plank"])
+	ease = float(d.get("ease", 0.0))
+	company = d.get("company", {})
+	progress = d.get("progress", {})
+	struck = d.get("struck", {})
+	met = d.get("met", {})
 	for dd in decor:   # JSON brings numbers back as floats
-		dd.x = int(dd.x)
-		dd.y = int(dd.y)
+		for k in ["x", "y", "d", "w", "p"]:
+			if dd.has(k):
+				dd[k] = int(dd[k])
 	changed.emit()
 
 func save() -> void:
@@ -324,7 +519,7 @@ func _actions() -> void:
 		"move_left": [KEY_A, KEY_LEFT], "move_right": [KEY_D, KEY_RIGHT],
 		"move_up": [KEY_W, KEY_UP], "move_down": [KEY_S, KEY_DOWN],
 		"interact": [KEY_E, KEY_SPACE, KEY_ENTER], "build": [KEY_B], "bag": [KEY_I, KEY_TAB], "cancel": [KEY_ESCAPE],
-		"pickup": [KEY_X],
+		"pickup": [KEY_X], "rest": [KEY_R], "ui_accept": [KEY_E],
 	}
 	for a in keys:
 		if not InputMap.has_action(a):

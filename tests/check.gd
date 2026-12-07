@@ -49,7 +49,7 @@ func _initialize() -> void:
 	G.add("wood", 20); G.add("stone", 20); G.add("shard", 10)
 	ok(G.build_home("sn_chestra_house_organ_chimney") and G.home == "sn_chestra_house_organ_chimney", "home built")
 	var w: int = G.count("wood")
-	ok(G.build_home("sn_chestra_house_lyre_shop") and G.count("wood") == w - 4, "restyle costs 4 wood")
+	ok(G.build_home("sn_chestra_house_canal_arch") and G.count("wood") == w - 4, "restyle costs 4 wood")
 	# decor
 	ok(not G.can_place("bench", Vector2i(16, 21)), "no decor on the home slot")
 	ok(not G.can_place("bench", Vector2i(20, 21)), "the doorstep path stays clear")
@@ -68,7 +68,71 @@ func _initialize() -> void:
 	var copy = JSON.parse_string(JSON.stringify(d))
 	G.new_game()
 	G.from_dict(copy)
-	ok(G.day == 2 and G.home == "sn_chestra_house_lyre_shop" and G.points("nero") == 500, "save round trip")
+	ok(G.day == 2 and G.home == "sn_chestra_house_canal_arch" and G.points("nero") == 500, "save round trip")
+	# ---- milestone 2: Stellars, crafting, Standing Orders, rest, berry beds
+	G.new_game()
+	ok(G.stellars == Data.MORNING_SHARE, "a new game starts with one morning share")
+	for i in 5:
+		G.morning_share()
+	ok(G.stellars == Data.WALLET_MAX, "the wallet holds about three days")
+	var w0: int = G.count("wood")
+	ok(G.buy("wood") and G.count("wood") == w0 + 1 and G.stellars == Data.WALLET_MAX - Data.STALL.wood, "buy at the stall")
+	G.add("berry", 6)
+	ok(not G.craft("jam"), "jam needs Charlotte's recipe")
+	G.chat("charlotte")
+	ok("jam" in G.known and G.craft("jam") and G.count("jam") == 1, "first chat teaches the recipe; craft it")
+	G.add("wood", 9)
+	ok(G.craft("plank") and G.craft("plank") and G.craft("plank"), "planks are known from the start")
+	# order 1
+	ok(G.project() == 0 and not G.visiting("zephir"), "project 1 first; Zephir not here yet")
+	ok(G.can_rest("assigned") and not G.can_rest("own") and not G.can_rest("ground"), "before order 1 only assigned benches")
+	G.chip_in()
+	ok(G.given(0, "plank") == 3 and not G.is_struck(0), "partial chip-in keeps the project open")
+	G.add("shard", 4); G.add("lilac", 2); G.add("stone", 4)
+	G.chat("mara")
+	ok(G.craft("paint") and G.craft("paint"), "Mara teaches jade paint")
+	G.chip_in()
+	ok(G.is_struck(0) and G.project() == 1 and G.visiting("zephir"), "project 1 strikes order 1, project 2 is up, Zephir visits")
+	ok(G.can_rest("ground") and G.can_rest("own"), "after order 1, rest anywhere")
+	# rest and ease
+	G.ease = 0.0
+	G.rest(60.0, true)
+	ok(is_equal_approx(G.ease, 20.0), "an hour on a seat fills 20 Ease after order 1 (got %s)" % G.ease)
+	ok(G.keep_company("nero") and not G.keep_company("nero"), "company once a day")
+	G.ease = Data.EASE_MAX
+	var wb: int = G.count("wood")
+	G.gather("g0", "wood", 3)
+	ok(G.count("wood") == wb + 4, "at ease, gathering gives one more")
+	G.minute = 9 * 60
+	ok(G.nap() and G.minute == 11 * 60, "nap to 11:00")
+	G.minute = 21.5 * 60
+	ok(not G.nap(), "no nap after the evening; bed instead")
+	# berry beds
+	G.add("wood", 2); G.add("berry", 2)
+	ok(G.place("garden", Vector2i(24, 24)), "place a berry bed")
+	var bi: int = G.decor.size() - 1
+	ok(G.bed_state(bi) == "dry" and G.water(bi) and G.bed_state(bi) == "growing", "water the new bed")
+	G.sleep()
+	ok(G.bed_state(bi) == "ripe", "ripe the morning after watering")
+	var bb: int = G.count("berry")
+	ok(G.harvest(bi) and G.count("berry") == bb + 3 and G.bed_state(bi) == "picked", "harvest 3 berries")
+	G.sleep()
+	G.sleep()
+	ok(G.flagged_note != "" and G.bed_state(bi) == "dry", "an unwatered bed is flagged, never lost")
+	# order 2
+	G.add("stone", 6); G.add("shard", 3); G.add("wood", 4); G.add("berry", 6)
+	G.chat("laura")
+	for i in 3:
+		G.craft("nozzle")
+	G.craft("jam"); G.craft("jam")
+	G.chip_in()
+	ok(G.is_struck(1) and G.project() == -1, "project 2 strikes order 2")
+	G.sleep()
+	ok(G.bed_state(bi) == "ripe" and G.flagged_note == "", "after order 2 beds water themselves")
+	var d2 = JSON.parse_string(JSON.stringify(G.to_dict()))
+	G.new_game()
+	G.from_dict(d2)
+	ok(G.is_struck(0) and G.is_struck(1) and "nozzle" in G.known and G.decor[bi].has("w"), "new state survives a save")
 	# map sanity: every scenery picture and decor picture exists
 	for o in Data.scenery():
 		ok(ResourceLoader.exists(Data.OBJ % o.tex), "picture " + o.tex)

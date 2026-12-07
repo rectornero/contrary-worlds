@@ -26,6 +26,11 @@ var mode := "walk"          # walk | build
 var build_sel := ""         # decor id, "pickup" or ""
 var build_tile := Vector2i(21, 24)
 var current := {}
+var decor_spots := []       # seats and beds you placed: {"pos", "kind", "r", "i"}
+var seat_nodes := []        # scenery benches (turn jade when order 1 is struck)
+var wardens := []
+var sitting := {}           # {} when standing; else {"seat": bool, "with": id or ""}
+var _lights_out_day := -1
 var _margins := {}
 var _light_tex: GradientTexture2D
 var _step_t := 0.0
@@ -57,11 +62,13 @@ func _ready() -> void:
 	_walls()
 	for o in Data.scenery():
 		_scenery(o)
-	for id in Data.NEIGHBOR_ORDER:
+	for id in Data.NEIGHBOR_ORDER + Data.VISITORS:
 		var n := Npc.new()
 		world.add_child(n)
 		n.init(id)
 		npcs[id] = n
+	for i in Data.WARDENS.size():
+		_warden(i)
 	player = Walker.new()
 	world.add_child(player)
 	player.setup(Data.CHAR % Data.PLAYER)
@@ -88,6 +95,9 @@ func _ready() -> void:
 	Game.day_started.connect(_on_new_day)
 	Game.late_night.connect(_on_late)
 	Game.hearts_up.connect(_on_hearts)
+	Game.order_struck.connect(_on_struck)
+	Game.learned.connect(func(r): hud.toast("New recipe: " + Data.ITEMS[r].name + " (at the workbench)"))
+	_paint_jade()
 	Sound.start_music()
 	if not Game.intro_seen:
 		_intro.call_deferred()
@@ -160,7 +170,12 @@ func _scenery(o: Dictionary) -> void:
 	if o.has("door"):
 		_add_light(n, Vector2(0, -90), 1.0, Color(1.0, 0.7, 0.4))
 		spots.append({"pos": Data.NEIGHBORS[o.door].door * T, "kind": "door", "id": o.door, "r": 40.0})
+	if o.has("seat"):
+		seat_nodes.append(n)
+		spots.append({"pos": o.at * T + Vector2(0, 6), "kind": "seat", "seat": o.seat, "r": 60.0, "node": n})
 	match o.get("kind", ""):
+		"workbench": spots.append({"pos": o.at * T, "kind": "workbench", "r": 56.0})
+		"stall": spots.append({"pos": o.at * T, "kind": "stall", "r": 60.0})
 		"plot_sign": spots.append({"pos": o.at * T, "kind": "plot_sign", "r": 48.0})
 		"notice": spots.append({"pos": o.at * T, "kind": "notice", "r": 50.0})
 		"fountain": spots.append({"pos": o.at * T + Vector2(0, 8), "kind": "fountain", "r": 70.0})
@@ -210,7 +225,9 @@ func _rebuild_decor() -> void:
 		_drop_light(n)
 		n.queue_free()
 	decor_nodes.clear()
-	for d in Game.decor:
+	decor_spots.clear()
+	for i in Game.decor.size():
+		var d: Dictionary = Game.decor[i]
 		var def: Dictionary = Data.DECOR[d.id]
 		var sz: Vector2i = def.size
 		var at := Vector2((d.x + sz.x / 2.0) * T, (d.y + sz.y) * T)
@@ -218,6 +235,12 @@ func _rebuild_decor() -> void:
 		var n := _sprite_node(def.tex, at, solid, flat if def.get("flat", false) else world)
 		if def.has("light"):
 			_add_light(n, Vector2(0, _lamp_y(def.tex)), def.light)
+		if def.get("jade", false):
+			n.get_node("Pic").modulate = Data.JADE
+		if def.get("seat", false):
+			decor_spots.append({"pos": at + Vector2(0, 6), "kind": "seat", "seat": "own", "r": 60.0, "node": n, "i": i})
+		if def.get("bed", false):
+			decor_spots.append({"pos": at, "kind": "bed", "r": 54.0, "i": i})
 		decor_nodes.append(n)
 	grid.queue_redraw()
 
@@ -238,10 +261,22 @@ func _refresh_gather() -> void:
 
 # ---------------------------------------------------------------- every frame
 func _process(delta: float) -> void:
+	# the clock runs while you walk and work, and waits in talks, menus and decorating (design doc, section 5)
+	Game.clock_running = mode == "walk" and not hud.busy()
+	if not sitting.is_empty() and Game.clock_running:
+		var before := Game.minute
+		Game.minute = minf(Game.minute + delta * Game.MINUTES_PER_SECOND * 7.0, Game.LATEST)   # time slips by faster
+		Game.rest(Game.minute - before, sitting.seat)
 	var nt := Game.night()
 	sky.color = Game.sky_tint()
+	var dim := 1.0
+	if Game.minute >= 22 * 60 and not Game.is_struck(4):   # Standing Order 5: lights out at 22:00
+		dim = 0.45
+		if _lights_out_day != Game.day:
+			_lights_out_day = Game.day
+			hud.toast("Warden: " + Data.WARDEN_LINES[4])
 	for l in lights:
-		l[0].energy = nt * 0.75 * l[1]
+		l[0].energy = nt * 0.75 * l[1] * dim
 	Sound.set_night(nt)
 	if mode == "build":
 		cam.global_position = cam.global_position.lerp(Vector2(Data.PLOT.get_center()) * T, minf(1.0, delta * 5.0))
@@ -255,6 +290,10 @@ func _physics_process(delta: float) -> void:
 		player.step(Vector2.ZERO)
 		return
 	var dir := Input.get_vector("move_left", "move_right", "move_up", "move_down")
+	if not sitting.is_empty():
+		if dir.length() > 0.3:
+			stand_up()
+		return
 	player.step(dir)
 	if dir.length() > 0.1:
 		_step_t -= delta
@@ -277,12 +316,18 @@ func _find_current() -> void:
 		if d < 58 and d < best:
 			best = d
 			current = {"kind": "npc", "id": id}
-	for s in spots:
+	if not sitting.is_empty():
+		hud.prompt("E   Stand up" + ("" if not Game.at_ease() else "   ·   at ease"))
+		current = {"kind": "stand"}
+		return
+	for s in spots + decor_spots + wardens:
 		var d := probe.distance_to(s.pos)
 		if d < s.r and d < best:
 			if s.kind == "gather" and not Game.can_gather(s.key):
 				continue
 			if s.kind == "door" and not npcs[s.id].inside:
+				continue
+			if s.kind == "bed" and Game.bed_state(s.i) in ["picked", "growing"]:
 				continue
 			best = d
 			current = s
@@ -303,7 +348,12 @@ func _prompt_for(c: Dictionary) -> String:
 		"door": return "E   Knock"
 		"home": return "E   Sleep" if Game.home == "" else "E   Go in and sleep"
 		"plot_sign": return "E   Build & decorate"
-		"notice": return "E   Read the notice board"
+		"seat": return "E   Sit down"
+		"workbench": return "E   Use the workbench"
+		"stall": return "E   Canal stall"
+		"warden": return "E   Talk to the " + Data.WARDENS[c.i].name
+		"bed": return "E   Pick berries" if Game.bed_state(c.i) == "ripe" else "E   Water the berry bed"
+		"notice": return "E   Standing Orders board"
 		"fountain": return "E   Toss a pebble"
 	return ""
 
@@ -315,6 +365,8 @@ func _unhandled_input(e: InputEvent) -> void:
 		return
 	if e.is_action_pressed("interact"):
 		interact()
+	elif e.is_action_pressed("rest") and sitting.is_empty():
+		sit({}, "ground")
 	elif e.is_action_pressed("bag"):
 		hud.show_bag()
 	elif e.is_action_pressed("build"):
@@ -329,7 +381,20 @@ func interact() -> void:
 			hud.say("", "%s has turned in for the night. A lamp glows behind the curtain." % Data.NEIGHBORS[current.id].name, [])
 		"home": _ask_sleep()
 		"plot_sign": enter_build()
-		"notice": hud.show_notes(Data.TIPS[0], Data.TIPS.slice(1))
+		"notice": show_orders()
+		"stand": stand_up()
+		"seat":
+			sit(current, current.seat)
+		"workbench": show_workbench()
+		"stall": show_stall()
+		"warden": _warden_talk()
+		"bed":
+			if Game.bed_state(current.i) == "ripe":
+				Game.harvest(current.i)
+				Sound.play("pop")
+			elif Game.water(current.i):
+				Sound.play("bubble")
+				hud.toast("Watered. Berries by tomorrow morning.")
 		"fountain":
 			Sound.play("bubble")
 			hud.toast("Plink. Somewhere far off, someone's wish comes true.")
@@ -349,10 +414,21 @@ func _gather(key: String) -> void:
 	tw.tween_callback(_refresh_gather)
 
 func _ask_sleep() -> void:
-	var q := "Crawl into the tent and sleep until morning?" if Game.home == "" else "Go in and sleep until morning?"
-	hud.say("", q, ["Sleep (saves the game)", "Not yet"], func(i):
+	var q := "Crawl into the tent?" if Game.home == "" else "Go inside?"
+	var choices := ["Sleep until morning (saves the game)"]
+	var t := Game.nap_target()
+	if t >= 0:
+		choices.append("Nap until %d:00" % int(t / 60.0))
+	choices.append("Not yet")
+	hud.say("", q, choices, func(i):
 		if i == 0:
-			sleep_now())
+			sleep_now()
+		elif i == 1 and t >= 0:
+			Sound.play("settle")
+			hud.fade(func():
+				Game.nap()
+				for id in npcs:
+					npcs[id].settle()))
 
 func sleep_now() -> void:
 	Sound.play("settle")
@@ -367,6 +443,9 @@ func _on_new_day(_d: int) -> void:
 	player.facing = "down"
 	cam.reset_smoothing()
 	hud.toast("Day %d. Everything outside has grown back." % Game.day)
+	if Game.flagged_note != "":
+		hud.toast(Game.flagged_note)
+	_rebuild_decor()
 
 func _on_late() -> void:
 	hud.toast("It's very late. The lane is asleep; your bed is waiting whenever you are.")
@@ -408,6 +487,9 @@ func _talk_menu(id: String, text: String) -> void:
 		else:
 			choices.append("Need a hand with anything?")
 			acts.append("favour_ask")
+	if Game.can_keep_company(id):
+		choices.append("Sit together for a while")
+		acts.append("company")
 	choices.append("See you later")
 	acts.append("bye")
 	hud.say(info.name, text, choices, func(i): _talk_act(id, acts[i] if i >= 0 else "bye"), Game.hearts(id), _voice(id))
@@ -436,6 +518,13 @@ func _talk_act(id: String, act: String) -> void:
 				_talk_menu(id, String(info.gift[t]).replace("{me}", "Aria")), Game.hearts(id), _voice(id))
 		"favour_ask":
 			_talk_menu(id, Game.favour(id).ask)
+		"company":
+			Sound.play("settle")
+			hud.fade(func():
+				Game.minute = minf(Game.minute + 40.0, Game.LATEST)
+				Game.keep_company(id)
+				hud.toast("%s  +%d friendship" % [info.name, Data.COMPANY_POINTS])
+				_talk_menu(id, Data.COMPANY_LINES[id]))
 		"favour_give":
 			if Game.do_favour(id):
 				Sound.play("claim")
@@ -663,3 +752,167 @@ class PlotGrid extends Node2D:
 				draw_rect(r, Color(1, 1, 0.95, 0.35), false, 1.0)
 		if p.has_point(cursor):
 			draw_rect(Rect2(cursor.x * t, cursor.y * t, t, t), Color(1, 0.95, 0.7, 0.9), false, 3.0)
+
+
+# ---------------------------------------------------------------- the Punctuality Wardens
+func _warden(i: int) -> void:
+	var w: Dictionary = Data.WARDENS[i]
+	var b := StaticBody2D.new()
+	b.position = w.at * T
+	var cs := CollisionShape2D.new()
+	var c := CircleShape2D.new()
+	c.radius = 16
+	cs.shape = c
+	cs.position = Vector2(0, -8)
+	b.add_child(cs)
+	var tex: Texture2D = load(w.tex)
+	var sf := SpriteFrames.new()
+	sf.set_animation_speed("default", 3.0)
+	var fw := tex.get_width() / 4
+	for f in 4:
+		var a := AtlasTexture.new()
+		a.atlas = tex
+		a.region = Rect2(f * fw, 0, fw, tex.get_height())
+		sf.add_frame("default", a)
+	var spr := AnimatedSprite2D.new()
+	spr.sprite_frames = sf
+	spr.scale = Vector2(0.72, 0.72)
+	spr.offset = Vector2(0, -tex.get_height() / 2.0 + 4)
+	spr.play()
+	spr.frame = i
+	b.add_child(spr)
+	_add_light(b, Vector2(0, -60), 0.35, Color(0.4, 0.9, 1.0))
+	world.add_child(b)
+	wardens.append({"pos": w.at * T, "kind": "warden", "i": i, "r": 56.0})
+
+func _warden_talk() -> void:
+	var w: Dictionary = Data.WARDENS[current.i]
+	var order: int = current.i   # Warden of Benches speaks for order 1, Warden of Gardens for order 2
+	var line: String = Data.WARDEN_LINES["done"] if Game.is_struck(order) else Data.WARDEN_LINES[order]
+	Sound.play("station_chime")
+	hud.say(w.name, line, [])
+
+func _warn(order: int) -> void:
+	Sound.play("station_chime")
+	hud.say(Data.WARDENS[0].name, Data.WARDEN_LINES[order], [])
+
+# ---------------------------------------------------------------- rest
+func sit(spot: Dictionary, kind: String) -> void:
+	if not Game.can_rest(kind):
+		_warn(0)
+		return
+	sitting = {"seat": kind != "ground", "with": ""}
+	if spot.has("pos"):
+		player.global_position = spot.pos + Vector2(0, -4)
+	player.facing = "down"
+	player.step(Vector2.ZERO)
+	player.spr.position.y = 6 if kind != "ground" else 10
+	Sound.play("settle")
+	# a neighbour close by keeps you company (once a day each)
+	for id in npcs:
+		var n: Npc = npcs[id]
+		if n.visible and not n.inside and n.global_position.distance_to(player.global_position) < 4 * T and Game.can_keep_company(id):
+			Game.keep_company(id)
+			sitting.with = id
+			n.talking = true
+			n.face(player.global_position)
+			hud.say(Data.NEIGHBORS[id].name, Data.COMPANY_LINES[id], [], func(_i): n.talking = false, Game.hearts(id), _voice(id))
+			hud.toast("%s  +%d friendship" % [Data.NEIGHBORS[id].name, Data.COMPANY_POINTS])
+			break
+
+func stand_up() -> void:
+	if sitting.is_empty():
+		return
+	sitting = {}
+	player.spr.position.y = 0
+
+# ---------------------------------------------------------------- the board, the workbench and the stall
+func show_orders() -> void:
+	var b := hud.open_page("Standing Orders")
+	for i in Data.ORDERS.size():
+		var o: Dictionary = Data.ORDERS[i]
+		var done := Game.is_struck(i)
+		var t := "%d.  %s" % [i + 1, o.text]
+		b.add_child(hud.rich(("[s]%s[/s]" % t) if done else t, 18, Hud.PLUM_SOFT if done else Hud.PLUM))
+		if done and o.note != "":
+			b.add_child(hud.hand(o.note))
+	var p := Game.project()
+	b.add_child(HSeparator.new())
+	if p < 0:
+		b.add_child(hud.rich("No project on the board for now. Orders 3 to 7 come with later projects.", 18, Hud.PLUM_SOFT))
+		return
+	var pj: Dictionary = Data.PROJECTS[p]
+	b.add_child(hud.rich("[b]This week: %s[/b], led by %s" % [pj.name, Data.NEIGHBORS[pj.lead].name], 21, Hud.ROSE))
+	b.add_child(hud.rich(pj.pitch, 18, Hud.PLUM))
+	var parts := []
+	for k in pj.needs:
+		parts.append("%s %d/%d (you have %d)" % [Data.ITEMS[k].name, Game.given(p, k), pj.needs[k], Game.count(k)])
+	b.add_child(hud.rich("  ·  ".join(parts), 17, Hud.PLUM_SOFT))
+	var btn := Button.new()
+	btn.text = "Chip in what I have"
+	btn.pressed.connect(func():
+		var n := Game.chip_in()
+		Sound.play("claim" if n > 0 else "chime_wrong")
+		if Game.is_struck(pj.order):
+			hud.close_page()
+		else:
+			show_orders())
+	b.add_child(btn)
+	btn.grab_focus.call_deferred()
+
+func _on_struck(o: int) -> void:
+	var pj: Dictionary
+	for x in Data.PROJECTS:
+		if x.order == o:
+			pj = x
+	Sound.play("levelup")
+	hud.toast("Standing Order %d is struck out!" % (o + 1))
+	_paint_jade()
+	_say_lines(pj.lead, pj.done.duplicate())
+
+func _say_lines(id: String, lines: Array) -> void:
+	if lines.is_empty():
+		return
+	var t: String = lines.pop_front()
+	hud.say(Data.NEIGHBORS[id].name, t, [], func(_i): _say_lines.call_deferred(id, lines), Game.hearts(id), _voice(id))
+
+func _paint_jade() -> void:
+	if Game.is_struck(0):
+		for n in seat_nodes:
+			n.get_node("Pic").modulate = Data.JADE
+
+func show_workbench() -> void:
+	var b := hud.open_page("Workbench")
+	b.add_child(hud.rich("Recipes come from your neighbours: a first chat with each teaches one.", 17, Hud.PLUM_SOFT))
+	for r in Data.RECIPE_ORDER:
+		var rec: Dictionary = Data.RECIPES[r]
+		var h := HBoxContainer.new()
+		var btn := Button.new()
+		btn.custom_minimum_size = Vector2(240, 0)
+		if r in Game.known:
+			btn.text = "Make %s  (have %d)" % [Data.ITEMS[r].name, Game.count(r)]
+			btn.disabled = not Game.can_craft(r)
+			btn.pressed.connect(func():
+				if Game.craft(r):
+					Sound.play("settle")
+				show_workbench())
+		else:
+			btn.text = "???"
+			btn.disabled = true
+		h.add_child(btn)
+		var sub := Data.cost_text(rec.needs) if r in Game.known else "Ask %s" % Data.NEIGHBORS[rec.from].name
+		h.add_child(hud.rich("   " + sub, 18, Hud.PLUM))
+		b.add_child(h)
+
+func show_stall() -> void:
+	var b := hud.open_page("Canal stall")
+	b.add_child(hud.rich("Flat prices, shown plainly. You have [b]%d Stellars[/b] (a fresh share every morning)." % Game.stellars, 18, Hud.PLUM))
+	for k in Data.ITEM_ORDER:
+		var btn := Button.new()
+		btn.text = "%s  ·  %d Stellars  (have %d)" % [Data.ITEMS[k].name, Data.STALL[k], Game.count(k)]
+		btn.disabled = Game.stellars < Data.STALL[k]
+		btn.pressed.connect(func():
+			if Game.buy(k):
+				Sound.play("claim")
+			show_stall())
+		b.add_child(btn)

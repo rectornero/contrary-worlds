@@ -32,10 +32,14 @@ func settle() -> void:
 
 func _wants_inside() -> bool:
 	var h := Game.minute / 60.0
+	if info.get("visitor", false):   # visitors come over from the Station by day while their project is on
+		return h < 9.0 or h >= 18.0 or not Game.visiting(id)
 	return h < 7.0 or h >= 21.0
 
 func _anchor() -> Vector2:
 	var h := Game.hour()
+	if info.get("visitor", false):
+		return info.anchor
 	if (h >= 12.0 and h < 14.0) or (h >= 17.5 and h < 20.5):
 		return Data.PLAZA + Vector2((Data.NEIGHBOR_ORDER.find(id) - 1) * 2.6, 0.0)
 	return info.anchor
